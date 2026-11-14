@@ -2,13 +2,18 @@ const express = require("express");
 const axios = require("axios");
 const { protect } = require("../middleware/authMiddleware");
 
-// Module 4.1 — runs C++ and Java code through Judge0 (Python, JavaScript and
-// React run inside the student's browser, so they cost nothing).
+// Module 4.1 — runs C++ and Java code on a remote sandbox (Python,
+// JavaScript and React run inside the student's browser, so they cost nothing).
 //
-// Env (one of):
-//   RapidAPI free plan:  JUDGE0_URL=https://judge0-ce.p.rapidapi.com
-//                        JUDGE0_KEY=<RapidAPI key>  JUDGE0_HOST=judge0-ce.p.rapidapi.com
-//   Self-hosted Judge0:  JUDGE0_URL=http://your-server:2358   (no key needed)
+// Two free runners are supported:
+//   1. Judge0  — used when JUDGE0_URL is set.
+//        RapidAPI free plan: JUDGE0_URL=https://judge0-ce.p.rapidapi.com
+//                            JUDGE0_KEY=<RapidAPI key>  JUDGE0_HOST=judge0-ce.p.rapidapi.com
+//        Self-hosted:        JUDGE0_URL=http://your-server:2358   (no key)
+//   2. Piston  — used otherwise. Needs no key: the public instance at
+//        https://emkc.org/api/v2/piston (rate limited), or your own Piston
+//        server with PISTON_URL=http://your-server:2000/api/v2
+// CODE_RUNNER=judge0 | piston forces one of them.
 const router = express.Router();
 
 const LANGUAGE_IDS = { cpp: 54, java: 62 }; // Judge0 CE: C++ (GCC 9.2.0), Java (OpenJDK 13)
@@ -33,6 +38,71 @@ function limit(req, res, next) {
   return next();
 }
 
+const PISTON_LANG = { cpp: { language: "c++", file: "main.cpp" }, java: { language: "java", file: "Main.java" } };
+
+function pickRunner() {
+  const forced = (process.env.CODE_RUNNER || "").toLowerCase();
+  if (forced === "judge0" || forced === "piston") return forced;
+  return process.env.JUDGE0_URL ? "judge0" : "piston";
+}
+
+async function runJudge0(language, code, stdin) {
+  const headers = { "Content-Type": "application/json" };
+  if (process.env.JUDGE0_KEY) {
+    headers["X-RapidAPI-Key"] = process.env.JUDGE0_KEY;
+    headers["X-RapidAPI-Host"] = process.env.JUDGE0_HOST || new URL(process.env.JUDGE0_URL).host;
+  }
+  const url = `${process.env.JUDGE0_URL.replace(/\/$/, "")}/submissions?base64_encoded=true&wait=true`;
+  const { data } = await axios.post(url, {
+    source_code: b64(code),
+    language_id: LANGUAGE_IDS[language],
+    stdin: b64(stdin),
+    cpu_time_limit: 5,
+    wall_time_limit: 10,
+    memory_limit: 128000,
+  }, { headers, timeout: 30000 });
+  return {
+    status: data?.status?.description || "Unknown",
+    ok: data?.status?.id === 3, // 3 = Accepted (ran without errors)
+    stdout: unb64(data?.stdout),
+    stderr: unb64(data?.stderr),
+    compileOutput: unb64(data?.compile_output),
+    time: data?.time ? Number(data.time) : null,
+    memory: data?.memory ?? null,
+  };
+}
+
+async function runPiston(language, code, stdin) {
+  const base = (process.env.PISTON_URL || "https://emkc.org/api/v2/piston").replace(/\/$/, "");
+  const { language: lang, file } = PISTON_LANG[language];
+  const { data } = await axios.post(`${base}/execute`, {
+    language: lang,
+    version: "*",
+    files: [{ name: file, content: code }],
+    stdin,
+    compile_timeout: 10000,
+    run_timeout: 5000,
+  }, { headers: { "Content-Type": "application/json" }, timeout: 30000 });
+  const compile = data?.compile;
+  const run = data?.run || {};
+  const compileFailed = compile && compile.code !== 0 && compile.code != null;
+  const ok = !compileFailed && run.code === 0 && !run.signal;
+  return {
+    status: compileFailed ? "Compilation Error" : run.signal === "SIGKILL" ? "Time Limit Exceeded" : ok ? "Accepted" : "Runtime Error",
+    ok,
+    stdout: compileFailed ? "" : run.stdout || "",
+    stderr: compileFailed ? "" : run.stderr || "",
+    compileOutput: compileFailed ? compile.stderr || compile.output || "" : "",
+    time: null,
+    memory: null,
+  };
+}
+
+// Which runner the server will use (shown in the Code Lab).
+router.get("/status", protect, (req, res) => {
+  res.json({ cppJava: pickRunner(), browser: ["python", "javascript", "react"] });
+});
+
 router.post("/run", protect, limit, async (req, res) => {
   const { language } = req.body;
   const code = typeof req.body.code === "string" ? req.body.code : "";
@@ -42,40 +112,21 @@ router.post("/run", protect, limit, async (req, res) => {
   }
   if (!code.trim()) return res.status(400).json({ message: "Write some code first" });
   if (code.length > MAX_CODE) return res.status(413).json({ message: "Code is too long" });
-  if (!process.env.JUDGE0_URL) {
+  const runner = pickRunner();
+  if (runner === "judge0" && !process.env.JUDGE0_URL) {
     return res.status(503).json({ message: "The C++/Java runner is not set up yet (JUDGE0_URL is missing on the server).", code: "RUNNER_NOT_CONFIGURED" });
   }
 
   try {
-    const headers = { "Content-Type": "application/json" };
-    if (process.env.JUDGE0_KEY) {
-      headers["X-RapidAPI-Key"] = process.env.JUDGE0_KEY;
-      headers["X-RapidAPI-Host"] = process.env.JUDGE0_HOST || new URL(process.env.JUDGE0_URL).host;
-    }
-    const url = `${process.env.JUDGE0_URL.replace(/\/$/, "")}/submissions?base64_encoded=true&wait=true`;
-    const { data } = await axios.post(url, {
-      source_code: b64(code),
-      language_id: LANGUAGE_IDS[language],
-      stdin: b64(stdin),
-      cpu_time_limit: 5,
-      wall_time_limit: 10,
-      memory_limit: 128000,
-    }, { headers, timeout: 30000 });
-
-    const statusId = data?.status?.id;
-    res.json({
-      status: data?.status?.description || "Unknown",
-      ok: statusId === 3, // 3 = Accepted (ran without errors)
-      stdout: unb64(data?.stdout),
-      stderr: unb64(data?.stderr),
-      compileOutput: unb64(data?.compile_output),
-      time: data?.time ? Number(data.time) : null,
-      memory: data?.memory ?? null,
-    });
+    const result = runner === "judge0" ? await runJudge0(language, code, stdin) : await runPiston(language, code, stdin);
+    res.json({ ...result, runner });
   } catch (err) {
     const status = err.response?.status;
-    console.error("[code-run]", status, err.response?.data || err.message);
-    if (status === 429) return res.status(429).json({ message: "The code runner's daily free limit is used up. Try again later.", code: "RUNNER_QUOTA" });
+    console.error(`[code-run:${runner}]`, status, err.response?.data || err.message);
+    if (status === 429) return res.status(429).json({ message: "The code runner is busy or its free limit is used up. Wait a minute and try again.", code: "RUNNER_QUOTA" });
+    if (runner === "piston" && (status === 401 || status === 403)) {
+      return res.status(503).json({ message: "The free public C++/Java runner refused the request. Set up the free Judge0 key (see HOW_TO_APPLY.txt).", code: "RUNNER_NOT_CONFIGURED" });
+    }
     res.status(502).json({ message: "The code runner is not responding. Please try again." });
   }
 });
