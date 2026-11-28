@@ -119,16 +119,21 @@ Describe the real-life situation in one sentence, then show a complete, runnable
 });
 
 // ── 3.1 Practice set (cached, structured) ───────────────────────────────
+// Models sometimes use other key names or put numbers/arrays where we expect text.
+const asText = (v, max) => (Array.isArray(v) ? v.join("\n") : typeof v === "number" ? String(v) : v);
 function cleanExercises(raw) {
-  const list = Array.isArray(raw) ? raw : raw?.exercises;
+  const list = Array.isArray(raw) ? raw : raw?.exercises || raw?.practice || raw?.items;
   return (Array.isArray(list) ? list : [])
-    .map((e) => ({
-      title: text(e?.title, 100),
-      description: text(e?.description, 1200),
-      expectedOutput: text(e?.expectedOutput, 600),
-      // keep a trailing newline so the student starts typing on a fresh line
-      starterCode: text(e?.starterCode, 1500) ? `${text(e?.starterCode, 1500)}\n` : "",
-    }))
+    .map((e) => {
+      const starter = text(asText(e?.starterCode ?? e?.starter_code ?? e?.starter), 1500);
+      return {
+        title: text(asText(e?.title ?? e?.name), 100),
+        description: text(asText(e?.description ?? e?.desc ?? e?.task ?? e?.problem), 1200),
+        expectedOutput: text(asText(e?.expectedOutput ?? e?.expected_output ?? e?.output ?? e?.sampleOutput), 600),
+        // keep a trailing newline so the student starts typing on a fresh line
+        starterCode: starter ? `${starter}\n` : "",
+      };
+    })
     .filter((e) => e.title && e.description)
     .slice(0, 3);
 }
@@ -146,14 +151,22 @@ Make them progressively harder (easy, medium, challenging). Do NOT include solut
 For each exercise give: "title", "description" (what to build, inputs and rules), "expectedOutput" (example output for a sample input) and "starterCode" (a short ${LANG_LABEL[language]} skeleton with TODO comments, no solution).${req.uiLang === "Urdu" ? ' Add a one-line Urdu explanation at the end of each "description".' : ""}
 Return a JSON object only: {"exercises":[{"title":"...","description":"...","expectedOutput":"...","starterCode":"..."}]}`;
     let exercises = [];
+    let lastProblem = "";
     for (let i = 0; i < 2 && exercises.length < 3; i++) {
       try {
-        exercises = cleanExercises(parseAIJson(await askAI(prompt, { system: MENTOR_SYSTEM, json: true, maxTokens: 2500 })));
+        const got = cleanExercises(parseAIJson(await askAI(prompt, { system: MENTOR_SYSTEM, json: true, maxTokens: 2500 })));
+        if (got.length > exercises.length) exercises = got;
+        if (got.length < 3) lastProblem = `the AI returned ${got.length} usable exercise(s)`;
       } catch (err) {
+        lastProblem = err.message;
         console.warn("[mentor] practice attempt failed:", err.message);
       }
     }
-    if (exercises.length < 3) return res.status(503).json({ message: "Could not create practice exercises right now. Please try again." });
+    // 1 or 2 good exercises are still useful; only fail when there are none.
+    if (!exercises.length) {
+      console.warn("[mentor] practice gave up:", lastProblem);
+      return res.status(503).json({ message: "Could not create practice exercises right now. Please try again in a minute." });
+    }
     await MentorContent.deleteMany({ language, levelIndex, kind: "practice", uiLang: req.uiLang });
     const doc = await MentorContent.create({ language, levelIndex, kind: "practice", uiLang: req.uiLang, exercises });
     res.json({ practiceId: doc._id, exercises, cached: false });
