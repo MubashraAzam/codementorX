@@ -9,10 +9,11 @@ const mentorContentSchema = new mongoose.Schema(
   {
     language:   { type: String, enum: LANGUAGES, required: true },
     levelIndex: { type: Number, required: true, min: 0, max: 19 },
-    kind:       { type: String, enum: ["lesson", "practice"], required: true },
+    kind:       { type: String, enum: ["lesson", "practice", "overview"], required: true },
     uiLang:     { type: String, enum: ["English", "Urdu"], default: "English" },
     text:       { type: String, default: "" },        // lesson markdown
     exercises:  { type: [Object], default: undefined }, // practice: [{ title, description, expectedOutput, starterCode }]
+    data:       { type: Object, default: undefined },   // overview: lesson cards (big idea, diagram, key syntax, mistake, recap, example)
   },
   { timestamps: true }
 );

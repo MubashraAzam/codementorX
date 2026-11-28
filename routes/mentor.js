@@ -11,7 +11,7 @@ const QuizAttempt = require("../models/QuizAttempt");
 const MentorContent = require("../models/MentorContent");
 
 // Module 3 — AI Content Generation & Mentorship.
-//   3.1 lessons, extra examples, practice sets (cached per level)
+//   3.1 lessons, lesson overview cards, extra examples, practice sets (cached per level)
 //   3.2 AI pair programming (code + conversation)
 //   3.3 Socratic hints (3-step ladder) and the tutor chat
 // Every prompt is built here on the server; the browser only sends the level,
@@ -157,6 +157,92 @@ Return a JSON object only: {"exercises":[{"title":"...","description":"...","exp
     await MentorContent.deleteMany({ language, levelIndex, kind: "practice", uiLang: req.uiLang });
     const doc = await MentorContent.create({ language, levelIndex, kind: "practice", uiLang: req.uiLang, exercises });
     res.json({ practiceId: doc._id, exercises, cached: false });
+  } catch (err) {
+    aiError(res, err);
+  }
+});
+
+// ── 3.1 Lesson overview cards (cached, structured) ──────────────────────
+// The level page shows these above the full lesson: the big idea, a small
+// diagram, key-syntax flip cards, a common mistake, a recap and a runnable
+// example for the Code tab.
+const cut = (v, n) => (typeof v === "string" ? v.trim().slice(0, n) : "");
+
+function cleanOverview(raw, level) {
+  if (!raw || typeof raw !== "object" || !cut(raw.bigIdea, 800)) return null;
+  const f = raw.flow || {};
+  let flow;
+  const checks = (Array.isArray(f.checks) ? f.checks : [])
+    .map((c) => ({ cond: cut(c?.cond, 60), result: cut(c?.result, 60) }))
+    .filter((c) => c.cond && c.result)
+    .slice(0, 3);
+  if (f.type === "decision" && checks.length) {
+    const samples = (Array.isArray(f.samples) ? f.samples : [])
+      .map((x) => ({ label: cut(x?.label, 30), hit: Math.min(Math.max(parseInt(x?.hit, 10) || 0, 0), checks.length) }))
+      .filter((x) => x.label)
+      .slice(0, 4);
+    flow = { type: "decision", title: cut(f.title, 60) || "How it decides", checks, else: cut(f.else, 60) || "else", samples };
+  } else {
+    const steps = (Array.isArray(f.steps) ? f.steps : [])
+      .map((x) => ({ label: cut(x?.label, 60), detail: cut(x?.detail, 80) }))
+      .filter((x) => x.label)
+      .slice(0, 5);
+    flow = { type: "steps", title: cut(f.title, 60) || "How it works", steps: steps.length ? steps : level.sub.split("·").map((t) => ({ label: t.trim(), detail: "" })).slice(0, 4) };
+  }
+  const cards = (Array.isArray(raw.cards) ? raw.cards : [])
+    .map((c) => ({ front: cut(c?.front, 24), label: cut(c?.label, 40), back: cut(c?.back, 60) }))
+    .filter((c) => c.front && c.back)
+    .slice(0, 6);
+  const m = raw.mistake || {};
+  const ex = raw.example || {};
+  return {
+    bigIdea: cut(raw.bigIdea, 800),
+    flow,
+    cards,
+    mistake: { title: cut(m.title, 80) || "Read errors slowly", text: cut(m.text, 400), wrong: cut(m.wrong, 120), right: cut(m.right, 120) },
+    recap: (Array.isArray(raw.recap) ? raw.recap : []).map((r) => cut(r, 140)).filter(Boolean).slice(0, 5),
+    example: {
+      file: cut(ex.file, 40) || "main",
+      code: cut(ex.code, 3000),
+      inputs: (Array.isArray(ex.inputs) ? ex.inputs : []).map((v) => cut(String(v ?? ""), 200)).filter(Boolean).slice(0, 4),
+    },
+  };
+}
+
+router.post("/overview", ...ai, async (req, res) => {
+  try {
+    const { language, levelIndex } = req.level;
+    if (!checkRegenCooldown(req, res)) return;
+    if (!req.body.fresh) {
+      const cached = await MentorContent.findOne({ language, levelIndex, kind: "overview", uiLang: req.uiLang }).sort({ createdAt: -1 });
+      if (cached?.data) return res.json({ ...cached.data, cached: true });
+    }
+    const L = LANG_LABEL[language];
+    const reads = language === "react" ? "" : ` that reads input from the user if it helps (${language === "python" ? "input()" : language === "javascript" ? "prompt()" : language === "cpp" ? "cin" : "Scanner"})`;
+    const prompt = `You are designing the overview cards of a lesson page for this ${levelLine(req.level)}
+Return a JSON object only, with exactly this shape:
+{
+ "bigIdea": "2 or 3 short sentences. Wrap code words in backticks and key words in **double stars**.",
+ "flow": EITHER {"type":"decision","title":"How ${L} decides","checks":[{"cond":"age >= 18","result":"You can vote!"},{"cond":"age >= 16","result":"Almost there!"}],"else":"Too young","samples":[{"label":"age 12","hit":2},{"label":"age 17","hit":1},{"label":"age 20","hit":0}]}
+        OR {"type":"steps","title":"How it works","steps":[{"label":"short step","detail":"3 to 6 words"}]} with 3 to 5 steps,
+ "cards": [{"front":"==","label":"equal","back":"5 == 5 → True"}] with 4 to 6 cards of the key syntax of this level,
+ "mistake": {"title":"short title","text":"1 or 2 sentences","wrong":"one wrong line of code","right":"the fixed line"},
+ "recap": ["4 short points the student now knows"],
+ "example": {"file":"main.${CODE_LANG[language] === "jsx" ? "jsx" : CODE_LANG[language] === "javascript" ? "js" : CODE_LANG[language] === "python" ? "py" : CODE_LANG[language]}","code":"a short runnable ${L} program (max 15 lines) that shows this level${reads}","inputs":["up to 3 example inputs, one per run; put \\n between values when it reads several; [] if it reads nothing"]}
+}
+Use "decision" ONLY when the level is about conditions or branching; "hit" is the index of the check that runs for that sample (use the number of checks for else).${req.uiLang === "Urdu" ? "\nWrite bigIdea, mistake.text and recap in simple Urdu (Urdu script); keep code, keywords and card fronts in English." : ""}`;
+    let data = null;
+    for (let i = 0; i < 2 && !data; i++) {
+      try {
+        data = cleanOverview(parseAIJson(await askAI(prompt, { system: MENTOR_SYSTEM, json: true, maxTokens: 1800 })), req.level);
+      } catch (err) {
+        console.warn("[mentor] overview attempt failed:", err.message);
+      }
+    }
+    if (!data) return res.status(503).json({ message: "Could not prepare the lesson cards right now. Please try again." });
+    await MentorContent.deleteMany({ language, levelIndex, kind: "overview", uiLang: req.uiLang });
+    await MentorContent.create({ language, levelIndex, kind: "overview", uiLang: req.uiLang, data });
+    res.json({ ...data, cached: false });
   } catch (err) {
     aiError(res, err);
   }

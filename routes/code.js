@@ -5,15 +5,15 @@ const { protect } = require("../middleware/authMiddleware");
 // Module 4.1 — runs C++ and Java code on a remote sandbox (Python,
 // JavaScript and React run inside the student's browser, so they cost nothing).
 //
-// Two free runners are supported:
-//   1. Judge0  — used when JUDGE0_URL is set.
+// Two free runners are supported. Piston is tried first; Judge0 is the backup:
+//   1. Judge0  — backup, used when JUDGE0_URL is set.
 //        RapidAPI free plan: JUDGE0_URL=https://judge0-ce.p.rapidapi.com
 //                            JUDGE0_KEY=<RapidAPI key>  JUDGE0_HOST=judge0-ce.p.rapidapi.com
 //        Self-hosted:        JUDGE0_URL=http://your-server:2358   (no key)
-//   2. Piston  — used otherwise. Needs no key: the public instance at
+//   2. Piston  — always tried first. Needs no key: the public instance at
 //        https://emkc.org/api/v2/piston (rate limited), or your own Piston
 //        server with PISTON_URL=http://your-server:2000/api/v2
-// CODE_RUNNER=judge0 | piston forces one of them.
+// CODE_RUNNER=judge0 | piston forces only one of them.
 const router = express.Router();
 
 const LANGUAGE_IDS = { cpp: 54, java: 62 }; // Judge0 CE: C++ (GCC 9.2.0), Java (OpenJDK 13)
@@ -40,10 +40,14 @@ function limit(req, res, next) {
 
 const PISTON_LANG = { cpp: { language: "c++", file: "main.cpp" }, java: { language: "java", file: "Main.java" } };
 
-function pickRunner() {
+// Which runners to try, in order. Piston goes first (no key, no daily quota);
+// Judge0 is the backup when JUDGE0_URL is set, so its small free quota
+// (about 50 runs a day) is kept for the moments Piston is down or busy.
+// CODE_RUNNER=judge0 | piston forces a single runner.
+function runnerPlan() {
   const forced = (process.env.CODE_RUNNER || "").toLowerCase();
-  if (forced === "judge0" || forced === "piston") return forced;
-  return process.env.JUDGE0_URL ? "judge0" : "piston";
+  if (forced === "judge0" || forced === "piston") return [forced];
+  return process.env.JUDGE0_URL ? ["piston", "judge0"] : ["piston"];
 }
 
 async function runJudge0(language, code, stdin) {
@@ -100,8 +104,19 @@ async function runPiston(language, code, stdin) {
 
 // Which runner the server will use (shown in the Code Lab).
 router.get("/status", protect, (req, res) => {
-  res.json({ cppJava: pickRunner(), browser: ["python", "javascript", "react"] });
+  const plan = runnerPlan();
+  res.json({ cppJava: plan[0], backup: plan[1] || null, browser: ["python", "javascript", "react"] });
 });
+
+function explainFailure(runner, err) {
+  const status = err.response?.status;
+  console.error(`[code-run:${runner}]`, status, err.response?.data || err.message);
+  if (status === 429) return { http: 429, body: { message: "The code runner is busy or its free limit is used up. Wait a minute and try again.", code: "RUNNER_QUOTA" } };
+  if (runner === "piston" && (status === 401 || status === 403)) {
+    return { http: 503, body: { message: "The free public C++/Java runner refused the request. Add the free Judge0 key as a backup (see HOW_TO_APPLY.txt).", code: "RUNNER_NOT_CONFIGURED" } };
+  }
+  return { http: 502, body: { message: "The code runner is not responding. Please try again." } };
+}
 
 router.post("/run", protect, limit, async (req, res) => {
   const { language } = req.body;
@@ -112,23 +127,25 @@ router.post("/run", protect, limit, async (req, res) => {
   }
   if (!code.trim()) return res.status(400).json({ message: "Write some code first" });
   if (code.length > MAX_CODE) return res.status(413).json({ message: "Code is too long" });
-  const runner = pickRunner();
-  if (runner === "judge0" && !process.env.JUDGE0_URL) {
+
+  const plan = runnerPlan();
+  if (plan.length === 1 && plan[0] === "judge0" && !process.env.JUDGE0_URL) {
     return res.status(503).json({ message: "The C++/Java runner is not set up yet (JUDGE0_URL is missing on the server).", code: "RUNNER_NOT_CONFIGURED" });
   }
 
-  try {
-    const result = runner === "judge0" ? await runJudge0(language, code, stdin) : await runPiston(language, code, stdin);
-    res.json({ ...result, runner });
-  } catch (err) {
-    const status = err.response?.status;
-    console.error(`[code-run:${runner}]`, status, err.response?.data || err.message);
-    if (status === 429) return res.status(429).json({ message: "The code runner is busy or its free limit is used up. Wait a minute and try again.", code: "RUNNER_QUOTA" });
-    if (runner === "piston" && (status === 401 || status === 403)) {
-      return res.status(503).json({ message: "The free public C++/Java runner refused the request. Set up the free Judge0 key (see HOW_TO_APPLY.txt).", code: "RUNNER_NOT_CONFIGURED" });
+  // Try each runner in turn. A program error (compile error, wrong output) is a
+  // normal result and is returned at once; only a runner failure moves on to the backup.
+  let failure = null;
+  for (const runner of plan) {
+    if (runner === "judge0" && !process.env.JUDGE0_URL) continue;
+    try {
+      const result = runner === "judge0" ? await runJudge0(language, code, stdin) : await runPiston(language, code, stdin);
+      return res.json({ ...result, runner, usedBackup: runner !== plan[0] });
+    } catch (err) {
+      failure = explainFailure(runner, err);
     }
-    res.status(502).json({ message: "The code runner is not responding. Please try again." });
   }
+  return res.status(failure.http).json(failure.body);
 });
 
 module.exports = router;
