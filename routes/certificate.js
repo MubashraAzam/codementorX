@@ -46,7 +46,16 @@ router.get("/:language", protect, validateLanguage, async (req, res) => {
 });
 
 // Public verification route for QR code scans
+function maskEmail(email) {
+  const [name, domain] = String(email || "").split("@");
+  if (!name || !domain) return "";
+  return `${name.slice(0, 2)}${"*".repeat(Math.max(2, Math.min(6, name.length - 2)))}@${domain}`;
+}
+
 router.get("/verify/:certificateNumber", async (req, res) => {
+  if (!/^[A-Za-z0-9-]{4,64}$/.test(String(req.params.certificateNumber))) {
+    return res.status(404).json({ message: "Certificate not found or invalid certificate ID" });
+  }
   try {
     const cert = await Certificate.findOne({ certificateNumber: req.params.certificateNumber }).populate(
       "userId",
@@ -65,11 +74,11 @@ router.get("/verify/:certificateNumber", async (req, res) => {
       projectsSolved: cert.projectsSolved,
       interviewScore: cert.interviewScore,
       issuedAt: cert.issuedAt,
+      // This page is public (anyone can scan the QR code), so personal details are masked.
       student: {
         name: studentName,
         username: cert.userId?.username || "Student",
-        email: cert.userId?.email || "",
-        contact: cert.userId?.contact || "Not provided",
+        email: maskEmail(cert.userId?.email),
         startDate: cert.userId?.createdAt || null,
       },
     });

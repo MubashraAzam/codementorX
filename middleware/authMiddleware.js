@@ -14,7 +14,7 @@ const protect = async (req, res, next) => {
     return res.status(401).json({ message: "Not authorized, token expired or invalid", code: "TOKEN_EXPIRED" });
   }
   try {
-    const user = await User.findById(decoded.id).select("-password -emailVerifyHash");
+    const user = await User.findById(decoded.id).select("-password -emailVerifyHash -passwordResetHash");
     if (!user) {
       return res.status(401).json({ message: "User not found or account removed", code: "USER_NOT_FOUND" });
     }

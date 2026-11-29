@@ -46,8 +46,19 @@ async function sendVerificationEmail(user, rawToken) {
   });
 }
 
+async function sendPasswordResetEmail(user, rawToken) {
+  const link = `${appUrl()}/reset-password/${rawToken}`;
+  const name = user.firstName || user.username;
+  return sendMail({
+    to: user.email,
+    subject: "Reset your CodeMentorX password",
+    text: `Hi ${name},\n\nSomeone asked to reset the password for your CodeMentorX account. Open this link to choose a new password:\n${link}\n\nThe link works once and expires in 30 minutes. If it was not you, ignore this email; your password stays the same.`,
+    html: `<p>Hi ${escapeHtml(name)},</p><p>Someone asked to reset the password for your CodeMentorX account.</p><p><a href="${link}" style="display:inline-block;padding:10px 18px;background:#8E1F4C;color:#fff;border-radius:8px;text-decoration:none">Choose a new password</a></p><p>Or open this link: ${link}</p><p>The link works once and expires in 30 minutes. If it was not you, ignore this email; your password stays the same.</p>`,
+  });
+}
+
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-module.exports = { sendMail, sendVerificationEmail };
+module.exports = { sendMail, sendVerificationEmail, sendPasswordResetEmail };

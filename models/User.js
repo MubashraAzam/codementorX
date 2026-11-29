@@ -32,6 +32,10 @@ const userSchema = new mongoose.Schema({
   emailVerifyHash:     { type: String, default: null },
   emailVerifyExpires:  { type: Date, default: null },
   emailVerifySentAt:   { type: Date, default: null },
+  // Forgot password (only the SHA-256 hash of the emailed token is stored)
+  passwordResetHash:    { type: String, default: null },
+  passwordResetExpires: { type: Date, default: null },
+  passwordResetSentAt:  { type: Date, default: null },
 
   // Module 1.4 — bumped on logout and password change so older tokens stop working.
   tokenVersion: { type: Number, default: 0 },

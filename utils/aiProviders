@@ -21,7 +21,8 @@ function groq() {
 }
 
 // options.maxTokens — output budget; options.json — ask for a JSON object (the
-// prompt must also say "JSON"); options.system — optional system instruction.
+// prompt must also say "JSON"); options.system — optional system instruction;
+// options.timeoutMs — longer wait for big answers (default 45 s).
 async function askGroq(prompt, options = {}) {
   const messages = [];
   if (options.system) messages.push({ role: "system", content: options.system });
@@ -33,7 +34,7 @@ async function askGroq(prompt, options = {}) {
       max_tokens: options.maxTokens || 1200,
       ...(options.json ? { response_format: { type: "json_object" } } : {}),
     },
-    { timeout: TIMEOUT_MS }
+    { timeout: options.timeoutMs || TIMEOUT_MS }
   );
   const text = completion.choices?.[0]?.message?.content;
   if (!text) throw new Error("Groq returned an empty response");
@@ -56,7 +57,7 @@ async function askGemini(prompt, options = {}) {
     ...(options.system ? { systemInstruction: { parts: [{ text: options.system }] } } : {}),
   };
   const res = await axios.post(url, body, {
-    timeout: TIMEOUT_MS,
+    timeout: options.timeoutMs || TIMEOUT_MS,
     headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
   });
   // Skip "thought" parts if the API ever returns them.

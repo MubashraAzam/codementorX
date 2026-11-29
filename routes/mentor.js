@@ -89,16 +89,18 @@ router.post("/lesson", ...ai, async (req, res) => {
     if (!checkRegenCooldown(req, res)) return;
     if (!req.body.fresh) {
       const cached = await MentorContent.findOne({ language, levelIndex, kind: "lesson", uiLang: req.uiLang }).sort({ createdAt: -1 });
-      if (cached) return res.json({ text: cached.text, cached: true });
+      // lessons saved before the real-world section was added are made again once
+      if (cached && /##\s*Real[- ]world/i.test(cached.text || "")) return res.json({ text: cached.text, cached: true });
     }
     const prompt = `Write a complete lesson for this ${levelLine(req.level)}
 Structure it as:
 ## Introduction (why this topic matters, 2-3 sentences)
 ## Key Concepts (each concept with a short explanation and a small \`\`\`${CODE_LANG[language]} example)
+## Real-world Example (one everyday situation, e.g. a shop bill, a login check, a marks sheet or a to-do list: one sentence about the situation, then a complete runnable \`\`\`${CODE_LANG[language]} program under 25 lines that uses this level's topics, then 2-3 bullet points explaining it)
 ## Common Mistakes (2-3 bullet points)
 ## Summary (3-5 bullet points)
-Target a beginner-to-intermediate student. Keep it under 900 words.${urduNote(req.uiLang)}`;
-    const lesson = await askAI(prompt, { system: MENTOR_SYSTEM, maxTokens: 2500 });
+Target a beginner-to-intermediate student. Keep it under 1100 words.${urduNote(req.uiLang)}`;
+    const lesson = await askAI(prompt, { system: MENTOR_SYSTEM, maxTokens: 3200 });
     await MentorContent.deleteMany({ language, levelIndex, kind: "lesson", uiLang: req.uiLang });
     await MentorContent.create({ language, levelIndex, kind: "lesson", uiLang: req.uiLang, text: lesson });
     res.json({ text: lesson, cached: false });

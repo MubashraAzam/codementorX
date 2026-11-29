@@ -17,6 +17,26 @@ const QUESTION_COUNT = 10;
 const TYPE_MIX = { concept: 4, output: 3, debug: 3 };
 const TYPE_LABEL = { concept: "Concepts", output: "Predict the output", debug: "Debugging" };
 
+// AIs sometimes write "predict_output", "Debugging", "ans": "C" or "correct": 2 — accept those too.
+function normalizeQuestion(raw) {
+  if (!raw || typeof raw !== "object") return raw;
+  const item = { ...raw };
+  const t = String(item.type || "").toLowerCase();
+  item.type = /debug|bug|fix|error/.test(t) ? "debug" : /output|predict|print|trace/.test(t) ? "output" : /concept|theory|mcq|knowledge/.test(t) ? "concept" : t;
+  if (item.q === undefined) item.q = item.question ?? item.prompt;
+  if (item.opts === undefined) item.opts = item.options ?? item.choices;
+  if (item.ans === undefined) item.ans = item.answer ?? item.correct ?? item.correctIndex ?? item.correct_index;
+  if (typeof item.ans === "string") {
+    const a = item.ans.trim();
+    if (/^[A-Da-d]$/.test(a)) item.ans = a.toUpperCase().charCodeAt(0) - 65;
+    else if (/^\d$/.test(a)) item.ans = Number(a);
+    else if (Array.isArray(item.opts)) item.ans = item.opts.findIndex((o) => String(o).trim() === a);
+  }
+  if (Array.isArray(item.opts)) item.opts = item.opts.map((o) => (typeof o === "string" ? o.replace(/^[A-D][).:]\s+/, "") : typeof o === "number" ? String(o) : o));
+  if (item.exp === undefined) item.exp = item.explanation ?? "";
+  return item;
+}
+
 function isValidQuestion(item) {
   const typeOk = ["concept", "output", "debug"].includes(item?.type);
   const needsCode = item?.type === "output" || item?.type === "debug";
@@ -75,7 +95,7 @@ Return a JSON object only, in this shape:
     try {
       const parsed = parseAIJson(await askAI(prompt, { maxTokens: 4000, json: true }));
       const list = Array.isArray(parsed) ? parsed : parsed?.questions;
-      const valid = Array.isArray(list) ? list.filter(isValidQuestion) : [];
+      const valid = Array.isArray(list) ? list.map(normalizeQuestion).filter(isValidQuestion) : [];
       if (valid.length > best.length) best = valid;
       const hasEveryType = Object.keys(TYPE_MIX).every((t) => valid.some((x) => x.type === t));
       if (valid.length >= QUESTION_COUNT && hasEveryType) break;

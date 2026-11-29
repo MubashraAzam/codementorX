@@ -3,7 +3,8 @@ const bcrypt = require("bcryptjs");
 const { body, validationResult } = require("express-validator");
 const User = require("../models/User");
 const { protect } = require("../middleware/authMiddleware");
-const { sendVerificationEmail } = require("../utils/mailer");
+const { sendVerificationEmail, sendPasswordResetEmail } = require("../utils/mailer");
+const crypto = require("crypto");
 const { isLanguage } = require("../data/curriculum");
 const {
   publicUser,
@@ -28,8 +29,9 @@ async function trySendVerification(user, rawToken) {
 
 // ── 1.1 Registration ─────────────────────────────────────────────────────
 router.post("/register", [
-  body("username").trim().isLength({ min: 3, max: 30 }).withMessage("Username must be 3–30 characters"),
-  body("email").trim().isEmail().withMessage("Enter a valid email address"),
+  body("username").isString().trim().isLength({ min: 3, max: 30 }).withMessage("Username must be 3–30 characters")
+    .matches(/^[A-Za-z0-9_.-]+$/).withMessage("Username can use letters, numbers, dot, dash and underscore"),
+  body("email").isString().trim().isEmail().isLength({ max: 254 }).withMessage("Enter a valid email address"),
   body("password").isString(),
 ], async (req, res) => {
   const errors = validationResult(req);
@@ -62,8 +64,8 @@ router.post("/register", [
 
 // ── 1.2 Login (username or email) ───────────────────────────────────────
 router.post("/login", [
-  body("username").trim().notEmpty(),
-  body("password").notEmpty(),
+  body("username").isString().trim().notEmpty().isLength({ max: 254 }),
+  body("password").isString().notEmpty().isLength({ max: 128 }),
 ], async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
@@ -133,6 +135,52 @@ router.post("/resend-verification", protect, async (req, res) => {
   }
 });
 
+// ── Forgot password ─────────────────────────────────────────────────────
+// Always answers the same way, so nobody can use it to find out which emails are registered.
+const RESET_MINUTES = 30;
+router.post("/forgot-password", [body("email").isString().trim().isEmail().isLength({ max: 254 })], async (req, res) => {
+  const generic = { message: "If an account uses this email, a reset link is on its way. Check your inbox (and spam)." };
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ message: "Enter a valid email address" });
+  try {
+    const user = await User.findOne({ email: req.body.email.trim().toLowerCase() });
+    if (!user) return res.json(generic);
+    if (user.passwordResetSentAt && Date.now() - user.passwordResetSentAt.getTime() < RESEND_COOLDOWN_MS) return res.json(generic);
+    const raw = crypto.randomBytes(32).toString("hex");
+    user.passwordResetHash = hashToken(raw);
+    user.passwordResetExpires = new Date(Date.now() + RESET_MINUTES * 60 * 1000);
+    user.passwordResetSentAt = new Date();
+    await user.save();
+    try { await sendPasswordResetEmail(user, raw); } catch (err) { console.error("Reset email failed:", err.message); }
+    res.json(generic);
+  } catch (error) {
+    res.status(500).json({ message: "Server error", error: error.message });
+  }
+});
+
+router.post("/reset-password", async (req, res) => {
+  try {
+    const token = typeof req.body.token === "string" ? req.body.token.trim() : "";
+    if (!/^[a-f0-9]{64}$/.test(token)) return res.status(400).json({ message: "This reset link is not valid" });
+    const problem = passwordProblem(req.body.password);
+    if (problem) return res.status(400).json({ message: problem });
+
+    const user = await User.findOne({ passwordResetHash: hashToken(token) });
+    if (!user || !user.passwordResetExpires || user.passwordResetExpires < new Date()) {
+      return res.status(400).json({ message: "This reset link is invalid or has expired. Ask for a new one.", code: "RESET_EXPIRED" });
+    }
+    user.password = await bcrypt.hash(req.body.password, await bcrypt.genSalt(10));
+    user.passwordResetHash = null;
+    user.passwordResetExpires = null;
+    user.tokenVersion = (user.tokenVersion || 0) + 1; // signs out every old session
+    user.emailVerified = true; // opening the emailed link proves the address
+    await user.save();
+    res.json({ message: "Password changed. You can log in with your new password." });
+  } catch (error) {
+    res.status(500).json({ message: "Server error", error: error.message });
+  }
+});
+
 // ── 1.3 Profile ──────────────────────────────────────────────────────────
 router.put("/profile", protect, async (req, res) => {
   try {
@@ -145,9 +193,15 @@ router.put("/profile", protect, async (req, res) => {
       avatarUrl, currentPassword, newPassword, language,
     } = req.body;
 
+    const texts = { firstName, lastName, email, username, dob, contact, avatarUrl, currentPassword, newPassword, language };
+    if (Object.values(texts).some((v) => v !== undefined && v !== null && typeof v !== "string")) {
+      return res.status(400).json({ message: "Invalid profile data" });
+    }
+
     if (username && username.trim() !== user.username) {
       const trimmed = username.trim();
       if (trimmed.length < 3 || trimmed.length > 30) return res.status(400).json({ message: "Username must be 3–30 characters" });
+      if (!/^[A-Za-z0-9_.-]+$/.test(trimmed)) return res.status(400).json({ message: "Username can use letters, numbers, dot, dash and underscore" });
       const existingUser = await User.findOne({ username: trimmed });
       if (existingUser) return res.status(400).json({ message: "Username is already taken" });
       user.username = trimmed;
