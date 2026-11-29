@@ -79,7 +79,7 @@ const historyBlock = (h) =>
 
 async function aiError(res, err) {
   console.error("[mentor]", err.message);
-  return res.status(503).json({ message: "The AI mentor is busy right now. Please try again in a moment." });
+  return res.status(503).json({ message: "All the AI helpers are busy right now. Please wait a few seconds and try again." });
 }
 
 // ── 3.1 Lesson (cached) ─────────────────────────────────────────────────

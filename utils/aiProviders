@@ -1,36 +1,53 @@
 // AI provider layer (Module 3).
-// askAI() tries providers in order (default: Gemini first, Groq as fallback,
-// as the proposal specifies) and moves to the next one on any error/timeout.
-// Providers without an API key are skipped.
+// askAI() tries providers in order and moves to the next one on any
+// error/timeout. Providers without an API key are skipped.
+//
+// Default order: Gemini -> Groq (Llama 70B) -> Mistral -> Groq small model.
+// The Groq small model has its own free limits, so it is a last backup that
+// needs no extra key.
+//
+// When a provider says "limit reached" (HTTP 429) it is rested for a short
+// time, so the next requests go straight to the next provider instead of
+// waiting for the same error again. If every provider is resting, they are
+// tried once more after a short wait.
 //
 // Env:
-//   GEMINI_API_KEY, GEMINI_MODEL (default gemini-3.6-flash; gemini-2.0-flash was shut down)
-//   GROQ_API_KEY,   GROQ_MODEL   (default llama-3.3-70b-versatile)
-//   AI_PROVIDER_ORDER            (default "gemini,groq")
+//   GEMINI_API_KEY,  GEMINI_MODEL     (default gemini-3.6-flash)
+//   GROQ_API_KEY,    GROQ_MODEL       (default llama-3.3-70b-versatile)
+//                    GROQ_FAST_MODEL  (default llama-3.1-8b-instant)
+//   MISTRAL_API_KEY, MISTRAL_MODEL    (default mistral-small-latest)
+//   AI_PROVIDER_ORDER (optional, default "gemini,groq,mistral,groq-fast")
 const axios = require("axios");
 const Groq = require("groq-sdk");
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash";
 const GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
+const GROQ_FAST_MODEL = process.env.GROQ_FAST_MODEL || "llama-3.1-8b-instant";
+const MISTRAL_MODEL = process.env.MISTRAL_MODEL || "mistral-small-latest";
 const TIMEOUT_MS = 45000;
+const DEFAULT_ORDER = "gemini,groq,mistral,groq-fast";
 
 let groqClient = null;
 function groq() {
-  if (!groqClient) groqClient = new Groq({ apiKey: process.env.GROQ_API_KEY });
+  if (!groqClient) groqClient = new Groq({ apiKey: process.env.GROQ_API_KEY, maxRetries: 0 });
   return groqClient;
+}
+
+function chatMessages(prompt, options) {
+  const messages = [];
+  if (options.system) messages.push({ role: "system", content: options.system });
+  messages.push({ role: "user", content: prompt });
+  return messages;
 }
 
 // options.maxTokens — output budget; options.json — ask for a JSON object (the
 // prompt must also say "JSON"); options.system — optional system instruction;
 // options.timeoutMs — longer wait for big answers (default 45 s).
-async function askGroq(prompt, options = {}) {
-  const messages = [];
-  if (options.system) messages.push({ role: "system", content: options.system });
-  messages.push({ role: "user", content: prompt });
+async function groqWith(model, prompt, options = {}) {
   const completion = await groq().chat.completions.create(
     {
-      model: GROQ_MODEL,
-      messages,
+      model,
+      messages: chatMessages(prompt, options),
       max_tokens: options.maxTokens || 1200,
       ...(options.json ? { response_format: { type: "json_object" } } : {}),
     },
@@ -40,6 +57,10 @@ async function askGroq(prompt, options = {}) {
   if (!text) throw new Error("Groq returned an empty response");
   return text;
 }
+const askGroq = (prompt, options) => groqWith(GROQ_MODEL, prompt, options);
+const askGroqFast = (prompt, options = {}) =>
+  // the small model has a smaller output limit
+  groqWith(GROQ_FAST_MODEL, prompt, { ...options, maxTokens: Math.min(options.maxTokens || 1200, 8000) });
 
 // Gemini through its REST API (no SDK, so model names never depend on an old package).
 async function askGemini(prompt, options = {}) {
@@ -66,32 +87,110 @@ async function askGemini(prompt, options = {}) {
   return text;
 }
 
+// Mistral (OpenAI-style chat API).
+async function askMistral(prompt, options = {}) {
+  const res = await axios.post(
+    "https://api.mistral.ai/v1/chat/completions",
+    {
+      model: MISTRAL_MODEL,
+      messages: chatMessages(prompt, options),
+      max_tokens: options.maxTokens || 1200,
+      ...(options.json ? { response_format: { type: "json_object" } } : {}),
+    },
+    {
+      timeout: options.timeoutMs || TIMEOUT_MS,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.MISTRAL_API_KEY}` },
+    }
+  );
+  const content = res.data?.choices?.[0]?.message?.content;
+  // Mistral can return either a string or a list of parts.
+  const text = Array.isArray(content) ? content.map((p) => p.text || "").join("") : content;
+  if (!text) throw new Error("Mistral returned an empty response");
+  return text;
+}
+
 const PROVIDERS = {
   gemini: { ask: askGemini, key: "GEMINI_API_KEY" },
   groq: { ask: askGroq, key: "GROQ_API_KEY" },
+  mistral: { ask: askMistral, key: "MISTRAL_API_KEY" },
+  "groq-fast": { ask: askGroqFast, key: "GROQ_API_KEY" },
 };
 
 function providerOrder() {
-  return (process.env.AI_PROVIDER_ORDER || "gemini,groq")
+  const names = (process.env.AI_PROVIDER_ORDER || DEFAULT_ORDER)
     .split(",")
     .map((p) => p.trim().toLowerCase())
     .filter((p) => PROVIDERS[p] && process.env[PROVIDERS[p].key]);
+  return [...new Set(names)];
+}
+
+// ---- resting providers that hit their limit ----
+const restUntil = new Map(); // provider name -> time (ms) it can be used again
+const LONG_REST = 10 * 60 * 1000; // wrong key or daily limit: not worth a second try
+
+const statusOf = (err) => err?.status || err?.response?.status || 0;
+function detailOf(err) {
+  const d = err?.response?.data;
+  return d?.error?.message || d?.message || d?.detail || err?.error?.error?.message || err?.message || "unknown error";
+}
+function retryAfterMs(err) {
+  const h = err?.headers || err?.response?.headers || {};
+  const v = typeof h.get === "function" ? h.get("retry-after") : h["retry-after"];
+  const sec = Number(v);
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
+}
+function restFor(err) {
+  const status = statusOf(err);
+  const text = detailOf(err);
+  if (status === 401 || status === 403) return LONG_REST; // wrong key: stop asking it for a while
+  if (status !== 429 && !/rate limit|quota|too many requests/i.test(text)) return 0;
+  if (/per ?day|daily|PerDay|RPD|TPD/i.test(text)) return LONG_REST + 5 * 60 * 1000; // daily limit used up
+  return Math.min(Math.max(retryAfterMs(err), 20 * 1000), 2 * 60 * 1000);
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function tryProviders(names, prompt, options, errors) {
+  for (const name of names) {
+    try {
+      const text = await PROVIDERS[name].ask(prompt, options);
+      restUntil.delete(name);
+      return text;
+    } catch (err) {
+      errors.push(err);
+      const rest = restFor(err);
+      if (rest) restUntil.set(name, Date.now() + rest);
+      console.warn(`[ai] ${name} failed (${statusOf(err) || "no status"}), trying next provider: ${detailOf(err)}${rest ? ` — resting it ${Math.round(rest / 1000)} s` : ""}`);
+    }
+  }
+  return null;
 }
 
 async function askAI(prompt, options = {}) {
   const order = providerOrder();
-  if (!order.length) throw new Error("No AI provider is configured (set GEMINI_API_KEY and/or GROQ_API_KEY)");
-  let lastError;
-  for (const name of order) {
-    try {
-      return await PROVIDERS[name].ask(prompt, options);
-    } catch (err) {
-      lastError = err;
-      const detail = err.response?.data?.error?.message || err.message;
-      console.warn(`[ai] ${name} failed, trying next provider: ${detail}`);
-    }
+  if (!order.length) throw new Error("No AI provider is configured (set GEMINI_API_KEY, GROQ_API_KEY and/or MISTRAL_API_KEY)");
+  const errors = [];
+  const now = Date.now();
+  const ready = order.filter((n) => (restUntil.get(n) || 0) <= now);
+
+  let text = await tryProviders(ready, prompt, options, errors);
+  if (text) return text;
+
+  // Every provider failed or was resting. Per-minute limits clear quickly,
+  // so wait a moment and give those providers one more chance (not the ones
+  // with a wrong key or a used-up daily limit).
+  const later = Date.now();
+  const second = order.filter((n) => (restUntil.get(n) || 0) - later < LONG_REST);
+  const shortLimitHit = errors.some((e) => { const r = restFor(e); return r > 0 && r < LONG_REST; }) || ready.length < order.length;
+  if (second.length && shortLimitHit) {
+    await wait(Number(process.env.AI_RETRY_WAIT_MS ?? 4000));
+    text = await tryProviders(second, prompt, options, errors);
+    if (text) return text;
   }
-  throw lastError;
+
+  const last = errors[errors.length - 1] || new Error("All AI providers failed");
+  last.allProvidersFailed = true;
+  throw last;
 }
 
-module.exports = { askAI, askGroq, askGemini };
+module.exports = { askAI, askGroq, askGemini, askMistral, providerOrder, _restUntil: restUntil };
